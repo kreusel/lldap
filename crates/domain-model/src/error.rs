@@ -21,6 +21,13 @@ pub enum DomainError {
     EntityNotFound(String),
     #[error("Internal error: `{0}`")]
     InternalError(String),
+    #[error(
+        "Cannot add group {child_group_id:?} as a member of group {parent_group_id:?}: it would create a cycle in the group hierarchy"
+    )]
+    GroupMembershipCycle {
+        child_group_id: lldap_domain::types::GroupId,
+        parent_group_id: lldap_domain::types::GroupId,
+    },
 }
 
 impl From<sea_orm::TransactionError<DomainError>> for DomainError {

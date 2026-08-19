@@ -39,6 +39,7 @@ impl From<Model> for lldap_domain::types::Group {
             creation_date: group.creation_date,
             uuid: group.uuid,
             users: vec![],
+            child_groups: vec![],
             attributes: Vec::new(),
             modified_date: group.modified_date,
         }

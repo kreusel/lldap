@@ -58,6 +58,16 @@ pub trait AdminBackendHandler:
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
     async fn delete_group(&self, group_id: GroupId) -> Result<()>;
+    async fn add_group_to_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()>;
+    async fn remove_group_from_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()>;
     async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
     async fn add_group_attribute(&self, request: CreateAttributeRequest) -> Result<()>;
     async fn delete_user_attribute(&self, name: &AttributeName) -> Result<()>;
@@ -128,6 +138,26 @@ impl<Handler: BackendHandler> AdminBackendHandler for Handler {
     }
     async fn delete_group(&self, group_id: GroupId) -> Result<()> {
         <Handler as GroupBackendHandler>::delete_group(self, group_id).await
+    }
+    async fn add_group_to_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()> {
+        <Handler as GroupBackendHandler>::add_group_to_group(self, child_group_id, parent_group_id)
+            .await
+    }
+    async fn remove_group_from_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()> {
+        <Handler as GroupBackendHandler>::remove_group_from_group(
+            self,
+            child_group_id,
+            parent_group_id,
+        )
+        .await
     }
     async fn add_user_attribute(&self, request: CreateAttributeRequest) -> Result<()> {
         <Handler as SchemaBackendHandler>::add_user_attribute(self, request).await

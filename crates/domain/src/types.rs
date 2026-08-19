@@ -648,6 +648,9 @@ pub struct Group {
     pub creation_date: NaiveDateTime,
     pub uuid: Uuid,
     pub users: Vec<UserId>,
+    // Groups that are direct members of this group (nested groups). Does not include
+    // grandchildren: use the backend's nested-resolution helpers to get the full closure.
+    pub child_groups: Vec<GroupDetails>,
     pub attributes: Vec<Attribute>,
     pub modified_date: NaiveDateTime,
 }

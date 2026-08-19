@@ -132,6 +132,19 @@ pub trait GroupBackendHandler: ReadSchemaBackendHandler {
     async fn update_group(&self, request: UpdateGroupRequest) -> Result<()>;
     async fn create_group(&self, request: CreateGroupRequest) -> Result<GroupId>;
     async fn delete_group(&self, group_id: GroupId) -> Result<()>;
+    // Make `child_group_id` a member of `parent_group_id`. Fails with
+    // `DomainError::GroupMembershipCycle` if `parent_group_id` is already, directly or
+    // indirectly, a member of `child_group_id`.
+    async fn add_group_to_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()>;
+    async fn remove_group_from_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()>;
 }
 
 #[async_trait]

@@ -78,11 +78,21 @@ pub fn get_group_attribute(
                 .to_rfc3339()
                 .into_bytes(),
         ],
+        // Direct members: user DNs (subject to `user_filter`, which restricts what a
+        // non-admin user is allowed to see), plus nested groups' DNs. `user_filter` only
+        // ever redacts *users*, so child groups are always listed: a group is not personal
+        // data the way a user identity is.
         GroupFieldType::Member => group
             .users
             .iter()
             .filter(|u| user_filter.as_ref().map(|f| *u == f).unwrap_or(true))
             .map(|u| format!("uid={u},ou=people,{base_dn_str}").into_bytes())
+            .chain(
+                group
+                    .child_groups
+                    .iter()
+                    .map(|g| format!("cn={},ou=groups,{base_dn_str}", g.display_name).into_bytes()),
+            )
             .collect(),
         GroupFieldType::Uuid => vec![group.uuid.to_string().into_bytes()],
         GroupFieldType::Attribute(attr, _, _) => get_custom_attribute(&group.attributes, &attr)?,
@@ -407,7 +417,7 @@ mod tests {
     };
     use ldap3_proto::proto::LdapSubstringFilter;
     use lldap_domain::{
-        types::{GroupId, UserId},
+        types::{GroupDetails, GroupId, UserId},
         uuid,
     };
     use lldap_domain_handlers::handler::*;
@@ -428,6 +438,7 @@ mod tests {
                         display_name: "group_1".into(),
                         creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                         users: vec![UserId::new("bob"), UserId::new("john")],
+                        child_groups: vec![],
                         uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
                         attributes: Vec::new(),
                         modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
@@ -437,6 +448,7 @@ mod tests {
                         display_name: "BestGroup".into(),
                         creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                         users: vec![UserId::new("john")],
+                        child_groups: vec![],
                         uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
                         attributes: Vec::new(),
                         modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
@@ -517,6 +529,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_search_groups_uniquemember_includes_nested_child_group() {
+        let mut mock = MockTestBackendHandler::new();
+        mock.expect_list_groups()
+            .with(eq(Some(GroupRequestFilter::True)))
+            .times(1)
+            .return_once(|_| {
+                Ok(vec![Group {
+                    id: GroupId(1),
+                    display_name: "parent_group".into(),
+                    creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
+                    users: vec![UserId::new("bob")],
+                    // "child_group" is a nested group directly inside "parent_group": its DN
+                    // should show up alongside member users' DNs.
+                    child_groups: vec![GroupDetails {
+                        group_id: GroupId(2),
+                        display_name: "child_group".into(),
+                        creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
+                        uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
+                        attributes: Vec::new(),
+                        modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
+                    }],
+                    uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
+                    attributes: Vec::new(),
+                    modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
+                }])
+            });
+        let ldap_handler = setup_bound_admin_handler(mock).await;
+        let request =
+            make_group_search_request(LdapFilter::And(vec![]), vec!["cn", "uniqueMember"]);
+        let results = ldap_handler.do_search_or_dse(&request).await.unwrap();
+        let LdapOp::SearchResultEntry(entry) = &results[0] else {
+            panic!("Expected SearchResultEntry");
+        };
+        let unique_member = entry
+            .attributes
+            .iter()
+            .find(|a| a.atype == "uniqueMember")
+            .expect("uniqueMember attribute should be present");
+        assert_eq!(
+            unique_member.vals,
+            vec![
+                b"uid=bob,ou=people,dc=example,dc=com".to_vec(),
+                b"cn=child_group,ou=groups,dc=example,dc=com".to_vec(),
+            ],
+        );
+    }
+
+    #[tokio::test]
     async fn test_search_groups_by_groupid() {
         let mut mock = MockTestBackendHandler::new();
         mock.expect_list_groups()
@@ -528,6 +588,7 @@ mod tests {
                     id: GroupId(1),
                     creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                     users: vec![],
+                    child_groups: vec![],
                     uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
                     attributes: Vec::new(),
                     modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
@@ -574,6 +635,7 @@ mod tests {
                     id: GroupId(1),
                     creation_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),
                     users: vec![],
+                    child_groups: vec![],
                     uuid: uuid!("04ac75e0-2900-3e21-926c-2f732c26b3fc"),
                     attributes: Vec::new(),
                     modified_date: chrono::Utc.timestamp_opt(42, 42).unwrap().naive_utc(),

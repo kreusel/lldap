@@ -1,4 +1,4 @@
-use crate::sql_backend_handler::SqlBackendHandler;
+use crate::{group_graph::GroupGraph, sql_backend_handler::SqlBackendHandler, sql_tables::DbConnection};
 use async_trait::async_trait;
 use lldap_access_control::UserReadableBackendHandler;
 use lldap_domain::{
@@ -16,6 +16,11 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Set, TransactionTrait,
     sea_query::{Alias, Cond, Expr, Func, IntoCondition, OnConflict, SimpleExpr},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
 };
 use tracing::instrument;
 
@@ -91,6 +96,11 @@ fn get_group_filter_expr(filter: GroupRequestFilter) -> Cond {
 impl GroupListerBackendHandler for SqlBackendHandler {
     #[instrument(skip(self), level = "debug", ret, err)]
     async fn list_groups(&self, filters: Option<GroupRequestFilter>) -> Result<Vec<Group>> {
+        let group_graph = GroupGraph::load(&self.sql_pool).await?;
+        let filters = match filters {
+            Some(f) => Some(resolve_nested_group_filter(&self.sql_pool, &group_graph, f).await?),
+            None => None,
+        };
         let filters = filters
             .map(|f| {
                 GroupColumn::GroupId
@@ -121,6 +131,32 @@ impl GroupListerBackendHandler for SqlBackendHandler {
                 }
             })
             .collect();
+        // Populate each group's direct child groups (nested membership), e.g. for the LDAP
+        // `member`/`uniqueMember` attributes to expose subgroups alongside member users.
+        let all_child_ids: HashSet<GroupId> = groups
+            .iter()
+            .flat_map(|g| group_graph.direct_children_of(g.id))
+            .collect();
+        let child_group_details: HashMap<GroupId, GroupDetails> = if all_child_ids.is_empty() {
+            HashMap::new()
+        } else {
+            model::Group::find()
+                .filter(GroupColumn::GroupId.is_in(all_child_ids))
+                .all(&self.sql_pool)
+                .await?
+                .into_iter()
+                .map(|g| (g.group_id, GroupDetails::from(g)))
+                .collect()
+        };
+        for group in groups.iter_mut() {
+            let mut children: Vec<GroupDetails> = group_graph
+                .direct_children_of(group.id)
+                .into_iter()
+                .filter_map(|id| child_group_details.get(&id).cloned())
+                .collect();
+            children.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+            group.child_groups = children;
+        }
         // TODO: should be wrapped in a transaction
         let schema = self.get_schema().await?;
         let attributes = model::GroupAttributes::find()
@@ -154,6 +190,62 @@ impl GroupListerBackendHandler for SqlBackendHandler {
         groups.sort_by(|g1, g2| g1.display_name.cmp(&g2.display_name));
         Ok(groups)
     }
+}
+
+/// Rewrites `Member(user)` nodes into an `Or` of `GroupId` matches against the full set of
+/// groups `user` is, directly or transitively (through nested groups), a member of. This lets
+/// LDAP filters like `(member=uid=bob,...)` find groups bob belongs to via a subgroup, without
+/// requiring a recursive SQL query.
+fn resolve_nested_group_filter<'a>(
+    conn: &'a DbConnection,
+    graph: &'a GroupGraph,
+    filter: GroupRequestFilter,
+) -> Pin<Box<dyn Future<Output = Result<GroupRequestFilter>> + Send + 'a>> {
+    Box::pin(async move {
+        // Deliberately not `use GroupRequestFilter::*` here: the `GroupId` variant would
+        // shadow the `lldap_domain::types::GroupId` struct used below.
+        Ok(match filter {
+            GroupRequestFilter::And(fs) => {
+                GroupRequestFilter::And(resolve_nested_group_filters(conn, graph, fs).await?)
+            }
+            GroupRequestFilter::Or(fs) => {
+                GroupRequestFilter::Or(resolve_nested_group_filters(conn, graph, fs).await?)
+            }
+            GroupRequestFilter::Not(f) => GroupRequestFilter::Not(Box::new(
+                resolve_nested_group_filter(conn, graph, *f).await?,
+            )),
+            GroupRequestFilter::Member(user_id) => {
+                let direct_group_ids = model::Membership::find()
+                    .filter(MembershipColumn::UserId.eq(user_id))
+                    .all(conn)
+                    .await?
+                    .into_iter()
+                    .map(|m| m.group_id);
+                let mut matching_ids: Vec<GroupId> =
+                    graph.ancestors(direct_group_ids).into_iter().collect();
+                matching_ids.sort_by_key(|id| id.0);
+                GroupRequestFilter::Or(
+                    matching_ids
+                        .into_iter()
+                        .map(GroupRequestFilter::GroupId)
+                        .collect(),
+                )
+            }
+            other => other,
+        })
+    })
+}
+
+async fn resolve_nested_group_filters(
+    conn: &DbConnection,
+    graph: &GroupGraph,
+    filters: Vec<GroupRequestFilter>,
+) -> Result<Vec<GroupRequestFilter>> {
+    let mut resolved = Vec::with_capacity(filters.len());
+    for filter in filters {
+        resolved.push(resolve_nested_group_filter(conn, graph, filter).await?);
+    }
+    Ok(resolved)
 }
 
 #[async_trait]
@@ -258,6 +350,91 @@ impl GroupBackendHandler for SqlBackendHandler {
         }
         Ok(())
     }
+
+    #[instrument(skip(self), level = "debug", err, fields(child_group_id, parent_group_id))]
+    async fn add_group_to_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()> {
+        self.sql_pool
+            .transaction::<_, (), DomainError>(|transaction| {
+                Box::pin(async move {
+                    let graph = GroupGraph::load(transaction).await?;
+                    if graph.would_create_cycle(child_group_id, parent_group_id) {
+                        return Err(DomainError::GroupMembershipCycle {
+                            child_group_id,
+                            parent_group_id,
+                        });
+                    }
+                    let new_membership = model::group_memberships::ActiveModel {
+                        child_group_id: Set(child_group_id),
+                        parent_group_id: Set(parent_group_id),
+                    };
+                    new_membership.insert(transaction).await?;
+
+                    let now = chrono::Utc::now().naive_utc();
+                    for group_id in [child_group_id, parent_group_id] {
+                        model::groups::ActiveModel {
+                            group_id: Set(group_id),
+                            modified_date: Set(now),
+                            ..Default::default()
+                        }
+                        .update(transaction)
+                        .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[instrument(skip(self), level = "debug", err, fields(child_group_id, parent_group_id))]
+    async fn remove_group_from_group(
+        &self,
+        child_group_id: GroupId,
+        parent_group_id: GroupId,
+    ) -> Result<()> {
+        self.sql_pool
+            .transaction::<_, _, sea_orm::DbErr>(|transaction| {
+                Box::pin(async move {
+                    let res =
+                        model::GroupMembership::delete_by_id((child_group_id, parent_group_id))
+                            .exec(transaction)
+                            .await?;
+                    if res.rows_affected == 0 {
+                        return Err(sea_orm::DbErr::Custom(format!(
+                            "No such group membership: '{child_group_id:?}' -> '{parent_group_id:?}'"
+                        )));
+                    }
+
+                    let now = chrono::Utc::now().naive_utc();
+                    for group_id in [child_group_id, parent_group_id] {
+                        model::groups::ActiveModel {
+                            group_id: Set(group_id),
+                            modified_date: Set(now),
+                            ..Default::default()
+                        }
+                        .update(transaction)
+                        .await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(sea_orm::DbErr::Custom(msg)) => {
+                    DomainError::EntityNotFound(msg)
+                }
+                sea_orm::TransactionError::Transaction(sea_orm::DbErr::Custom(msg)) => {
+                    DomainError::EntityNotFound(msg)
+                }
+                sea_orm::TransactionError::Connection(e) => DomainError::DatabaseError(e),
+                sea_orm::TransactionError::Transaction(e) => DomainError::DatabaseError(e),
+            })?;
+        Ok(())
+    }
 }
 
 impl SqlBackendHandler {
@@ -340,6 +517,7 @@ impl SqlBackendHandler {
 mod tests {
     use super::*;
     use crate::sql_backend_handler::tests::*;
+    use lldap_auth::opaque::server::generate_random_private_key;
     use lldap_domain::{
         requests::CreateAttributeRequest,
         types::{Attribute, AttributeType, GroupName, UserId},
@@ -658,5 +836,90 @@ mod tests {
             })
             .await
             .unwrap_err();
+    }
+
+    /// Builds `grandparent > parent > child` (child is a member of parent, which is a member
+    /// of grandparent) and adds `user_id` directly to `child` only.
+    async fn setup_three_level_nested_groups(
+        handler: &SqlBackendHandler,
+        user_id: &str,
+    ) -> [GroupId; 3] {
+        let grandparent = insert_group(handler, "Grandparent").await;
+        let parent = insert_group(handler, "Parent").await;
+        let child = insert_group(handler, "Child").await;
+        handler.add_group_to_group(child, parent).await.unwrap();
+        handler
+            .add_group_to_group(parent, grandparent)
+            .await
+            .unwrap();
+        insert_membership(handler, child, user_id).await;
+        [grandparent, parent, child]
+    }
+
+    #[tokio::test]
+    async fn test_group_member_filter_matches_nested_membership() {
+        let sql_pool = get_initialized_db().await;
+        let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
+        insert_user_no_password(&handler, "deep_user").await;
+        setup_three_level_nested_groups(&handler, "deep_user").await;
+
+        // "deep_user" is only a direct member of "Child", but should show up as a member of
+        // every ancestor group too.
+        assert_eq!(
+            get_group_names(
+                &handler,
+                Some(GroupRequestFilter::Member(UserId::new("deep_user"))),
+            )
+            .await,
+            vec!["Child".into(), "Grandparent".into(), "Parent".into()],
+        );
+    }
+
+    #[tokio::test]
+    async fn test_group_member_filter_does_not_match_unrelated_group() {
+        let sql_pool = get_initialized_db().await;
+        let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
+        insert_user_no_password(&handler, "deep_user").await;
+        setup_three_level_nested_groups(&handler, "deep_user").await;
+        insert_group(&handler, "Unrelated").await;
+
+        assert_eq!(
+            get_group_names(
+                &handler,
+                Some(GroupRequestFilter::Member(UserId::new("deep_user"))),
+            )
+            .await,
+            vec!["Child".into(), "Grandparent".into(), "Parent".into()],
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_groups_populates_direct_child_groups() {
+        let sql_pool = get_initialized_db().await;
+        let handler = SqlBackendHandler::new(generate_random_private_key(), sql_pool);
+        insert_user_no_password(&handler, "deep_user").await;
+        let [grandparent, parent, child] =
+            setup_three_level_nested_groups(&handler, "deep_user").await;
+
+        let groups = handler.list_groups(None).await.unwrap();
+        let parent_group = groups.iter().find(|g| g.id == parent).unwrap();
+        assert_eq!(
+            parent_group
+                .child_groups
+                .iter()
+                .map(|g| g.group_id)
+                .collect::<Vec<_>>(),
+            vec![child],
+        );
+        // Grandchildren aren't included: only direct membership.
+        let grandparent_group = groups.iter().find(|g| g.id == grandparent).unwrap();
+        assert_eq!(
+            grandparent_group
+                .child_groups
+                .iter()
+                .map(|g| g.group_id)
+                .collect::<Vec<_>>(),
+            vec![parent],
+        );
     }
 }
