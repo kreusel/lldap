@@ -49,6 +49,14 @@ pub(crate) enum Memberships {
     GroupId,
 }
 
+// Group-to-group nesting: a `ChildGroupId` group is a member of a `ParentGroupId` group.
+#[derive(DeriveIden, Clone, Copy)]
+pub(crate) enum GroupMemberships {
+    Table,
+    ChildGroupId,
+    ParentGroupId,
+}
+
 #[allow(clippy::enum_variant_names)] // The table names are generated from the enum.
 #[derive(DeriveIden, PartialEq, Eq, Debug, Serialize, Deserialize, Clone, Copy)]
 pub(crate) enum UserAttributeSchema {
@@ -1161,6 +1169,68 @@ async fn migrate_to_v11(transaction: DatabaseTransaction) -> Result<DatabaseTran
     Ok(transaction)
 }
 
+async fn migrate_to_v12(transaction: DatabaseTransaction) -> Result<DatabaseTransaction, DbErr> {
+    let builder = transaction.get_database_backend();
+    // Table for nested groups: a group (the child) can be a member of another group (the
+    // parent), mirroring the `memberships` table used for user-in-group membership.
+    // Cycles (a group being, transitively, its own ancestor) are rejected at the application
+    // level when a new edge is inserted, rather than enforced in the schema.
+    transaction
+        .execute(
+            builder.build(
+                Table::create()
+                    .table(GroupMemberships::Table)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(GroupMemberships::ChildGroupId)
+                            .integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(GroupMemberships::ParentGroupId)
+                            .integer()
+                            .not_null(),
+                    )
+                    .primary_key(
+                        Index::create()
+                            .col(GroupMemberships::ChildGroupId)
+                            .col(GroupMemberships::ParentGroupId),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("GroupMembershipChildGroupForeignKey")
+                            .from(GroupMemberships::Table, GroupMemberships::ChildGroupId)
+                            .to(Groups::Table, Groups::GroupId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("GroupMembershipParentGroupForeignKey")
+                            .from(GroupMemberships::Table, GroupMemberships::ParentGroupId)
+                            .to(Groups::Table, Groups::GroupId)
+                            .on_delete(ForeignKeyAction::Cascade)
+                            .on_update(ForeignKeyAction::Cascade),
+                    ),
+            ),
+        )
+        .await?;
+    // Speed up "who are the parents of this group" / "who are the children of this group"
+    // lookups used when resolving nested membership.
+    transaction
+        .execute(
+            builder.build(
+                Index::create()
+                    .if_not_exists()
+                    .name("group-memberships-parent")
+                    .table(GroupMemberships::Table)
+                    .col(GroupMemberships::ParentGroupId),
+            ),
+        )
+        .await?;
+    Ok(transaction)
+}
+
 // This is needed to make an array of async functions.
 macro_rules! to_sync {
     ($l:ident) => {
@@ -1192,6 +1262,7 @@ pub(crate) async fn migrate_from_version(
         to_sync!(migrate_to_v9),
         to_sync!(migrate_to_v10),
         to_sync!(migrate_to_v11),
+        to_sync!(migrate_to_v12),
     ];
     assert_eq!(migrations.len(), (LAST_SCHEMA_VERSION.0 - 1) as usize);
     for migration in 2..=last_version.0 {

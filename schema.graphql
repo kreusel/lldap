@@ -166,6 +166,8 @@ type Mutation {
   updateGroup(group: UpdateGroupInput!): Success!
   addUserToGroup(userId: String!, groupId: Int!): Success!
   removeUserFromGroup(userId: String!, groupId: Int!): Success!
+  addGroupToGroup(childGroupId: Int!, parentGroupId: Int!): Success!
+  removeGroupFromGroup(childGroupId: Int!, parentGroupId: Int!): Success!
   deleteUser(userId: String!): Success!
   deleteGroup(groupId: Int!): Success!
   addUserAttribute(name: String!, attributeType: AttributeType!, isList: Boolean!, isVisible: Boolean!, isEditable: Boolean!): Success!
