@@ -18,7 +18,12 @@ WORKDIR /app
 
 RUN set -x \
     # Install build tools
-    && RUSTFLAGS=-Ctarget-feature=-crt-static cargo install wasm-pack cargo-chef \
+    # wasm-pack's own wasm-bindgen-cli auto-installer only ships prebuilt
+    # binaries for glibc targets, not musl/Alpine, so its build-from-source
+    # fallback here fails with "No such file or directory". Pre-installing
+    # wasm-bindgen-cli at the exact version app/Cargo.toml depends on makes
+    # wasm-pack find it already on PATH and skip its broken installer.
+    && RUSTFLAGS=-Ctarget-feature=-crt-static cargo install wasm-pack cargo-chef wasm-bindgen-cli@0.2.100 \
     && rustup target add wasm32-unknown-unknown
 
 # Prepare the dependency list.
